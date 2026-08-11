@@ -148,8 +148,17 @@ class SRFA_Gateway_Twilio implements SRFA_Gateway_Interface {
             'undelivered' => 'failed',
             'failed'      => 'failed',
         ];
-        $raw             = sanitize_text_field( $message_status );
-        $internal_status = isset( $status_map[ $raw ] ) ? $status_map[ $raw ] : 'failed';
+        $raw    = sanitize_text_field( $message_status );
+        $lookup = strtolower( trim( $raw ) );
+
+        if ( ! isset( $status_map[ $lookup ] ) ) {
+            // Never default to 'failed' on an unrecognised status — that would mark
+            // a delivered message as failed and expose it to a resend.
+            error_log( "[SMS Reminder] Twilio DLR: unknown status '{$raw}', row left untouched." );
+            return null;
+        }
+
+        $internal_status = $status_map[ $lookup ];
 
         return [
             'message_id' => sanitize_text_field( $message_sid ),

@@ -3,7 +3,7 @@
  * Plugin Name: SMS Reminder for Amelia
  * Plugin URI:  https://capitainesite.com/
  * Description: Envoi automatique de SMS de rappel de rendez-vous pour Amelia Booking, via SMS Partner, en lisant directement les tables Amelia. D'autres passerelles SMS arriveront dans les prochaines versions.
- * Version:     1.3.0
+ * Version:     1.4.0
  * Author:      Capitaine Site — Agence experte WordPress
  * Author URI:  https://capitainesite.com/
  * License:     GPL-2.0-or-later
@@ -30,7 +30,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 // ─── Constantes internes (non surchargeables) ────────────────────────────────
 
-define( 'SRFA_VERSION',    '1.3.0' );
+define( 'SRFA_VERSION',    '1.4.0' );
 define( 'SRFA_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SRFA_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'SRFA_LOG_TABLE',  'srfa_logs' );    // sans préfixe $wpdb->prefix
@@ -288,6 +288,71 @@ function srfa_maybe_migrate() {
         error_log( '[SMS Reminder] Migration table : colonne gateway ajoutée, anciens logs marqués gateway=smspartner.' );
     }
 
+    // 1c. Réparation + protection anti-doublon (v1.3 → v1.4)
+    //
+    // Contexte : une passerelle qui renvoie un statut non reconnu (SMS Partner a
+    // commencé à capitaliser « Delivered ») faisait basculer en 'failed' des envois
+    // parfaitement réussis. Le garde anti-doublon ne regardant que le statut, ces
+    // rendez-vous redevenaient éligibles à chaque passage du cron : 7 à 9 rappels
+    // envoyés à la même cliente.
+    //
+    // La contrainte UNIQUE ci-dessous rend le doublon impossible en base, quelle que
+    // soit la logique applicative au-dessus.
+    $has_unique = false;
+    foreach ( (array) $wpdb->get_results( "SHOW INDEX FROM {$table}" ) as $idx ) {
+        if ( 'uniq_appointment_slot' === $idx->Key_name ) {
+            $has_unique = true;
+            break;
+        }
+    }
+
+    if ( ! $has_unique ) {
+        // Réparation : une ligne 'failed' porteuse d'un sms_message_id a bien été
+        // acceptée par la passerelle. Elle n'est en échec qu'à cause d'un accusé
+        // de réception mal interprété.
+        $repaired = $wpdb->query(
+            "UPDATE {$table}
+             SET sms_status = 'delivered'
+             WHERE sms_status = 'failed'
+               AND sms_message_id IS NOT NULL
+               AND sms_message_id <> ''"
+        );
+        if ( $repaired ) {
+            error_log( "[SMS Reminder] Migration : {$repaired} ligne(s) 'failed' à tort remises en 'delivered'." );
+        }
+
+        // Dédoublonnage. Les lignes retirées sont archivées d'abord : on ne perd rien.
+        $backup = $table . '_dupes_backup';
+        $wpdb->query( "CREATE TABLE IF NOT EXISTS {$backup} LIKE {$table}" );
+
+        // Ligne conservée par (RDV, créneau, slot) : en priorité celle qui porte un
+        // message_id — preuve d'un envoi réel — sinon la plus ancienne.
+        $keepers = "SELECT keeper FROM (
+                        SELECT COALESCE(
+                                   MIN(CASE WHEN sms_message_id IS NOT NULL AND sms_message_id <> '' THEN id END),
+                                   MIN(id)
+                               ) AS keeper
+                        FROM {$table}
+                        GROUP BY appointment_id, appointment_datetime, reminder_slot
+                    ) AS k";
+
+        $wpdb->query( "INSERT INTO {$backup} SELECT * FROM {$table} WHERE id NOT IN ({$keepers})" );
+        $removed = $wpdb->query( "DELETE FROM {$table} WHERE id NOT IN ({$keepers})" );
+
+        if ( $removed ) {
+            error_log( "[SMS Reminder] Migration : {$removed} doublon(s) archivé(s) dans {$backup} puis supprimé(s)." );
+        }
+
+        $ok = $wpdb->query( "ALTER TABLE {$table}
+                             ADD UNIQUE KEY uniq_appointment_slot
+                             (appointment_id, appointment_datetime, reminder_slot)" );
+        if ( false === $ok ) {
+            error_log( '[SMS Reminder] Migration : échec de la contrainte UNIQUE — ' . $wpdb->last_error );
+        } else {
+            error_log( '[SMS Reminder] Migration : contrainte UNIQUE anti-doublon posée.' );
+        }
+    }
+
     $options = get_option( SRFA_OPTION_KEY, [] );
 
     // 2. Migration options : convertir v1.0 (message_template + reminder_hours_*) → structure slots
@@ -465,8 +530,17 @@ function srfa_process_slot( $slot_num, $slot_config ) {
                 FROM   {$log_tbl} AS l
                 WHERE  l.appointment_id       = appt.id
                   AND  l.reminder_slot        = %d
-                  AND  l.sms_status           IN ('pending', 'delivered')
                   AND  l.appointment_datetime = appt.bookingStart
+                  AND  (
+                        -- A non-null gateway message id proves the gateway accepted
+                        -- the send. THAT is the reliable already-sent signal, not the
+                        -- status, which a later delivery receipt can downgrade.
+                        -- Keying on status alone caused 7-9 duplicate reminders per
+                        -- customer once the gateway started returning a status the
+                        -- map did not recognise.
+                        (l.sms_message_id IS NOT NULL AND l.sms_message_id <> '')
+                        OR l.sms_status IN ('pending', 'delivered', 'skipped')
+                       )
           )
         GROUP BY appt.id",
         $from,
@@ -679,9 +753,13 @@ function srfa_delivery_webhook( WP_REST_Request $request ) {
 
     $parsed = $gateway->handle_dlr( $request );
 
-    if ( ! $parsed || empty( $parsed['message_id'] ) || empty( $parsed['status'] ) ) {
-        error_log( '[SMS Reminder] DLR webhook invalid payload for ' . $gateway_id );
-        return new WP_REST_Response( [ 'error' => 'invalid_payload' ], 400 );
+    // A null return means the gateway could not interpret the payload, or reported
+    // a status it does not recognise. In both cases the row is left exactly as it
+    // is: an unrecognised delivery receipt must never be able to mark a successful
+    // send as failed, because that would make it eligible for a resend.
+    if ( ! is_array( $parsed ) || empty( $parsed['message_id'] ) || empty( $parsed['status'] ) ) {
+        error_log( '[SMS Reminder] DLR webhook ignored for ' . $gateway_id . ' — unusable payload, row left untouched.' );
+        return new WP_REST_Response( [ 'ok' => true, 'ignored' => true ], 200 );
     }
 
     $log_tbl = $wpdb->prefix . SRFA_LOG_TABLE;

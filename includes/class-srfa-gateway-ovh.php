@@ -183,6 +183,13 @@ class SRFA_Gateway_OVH implements SRFA_Gateway_Interface {
         }
 
         // OVH bstatus codes: -1 pending, 0/1/2 delivered (varies), >= 4 failed.
+        // Guard against a non-numeric payload: (int) 'whatever' is 0, which would
+        // silently be read as "delivered". Anything unparseable leaves the row alone.
+        if ( ! is_numeric( $bstatus ) ) {
+            error_log( "[SMS Reminder] OVH DLR: non-numeric bstatus '{$bstatus}', row left untouched." );
+            return null;
+        }
+
         $code = (int) $bstatus;
         if ( $code === -1 ) {
             $internal = 'pending';

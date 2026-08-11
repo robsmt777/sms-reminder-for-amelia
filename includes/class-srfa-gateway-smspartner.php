@@ -112,14 +112,33 @@ class SRFA_Gateway_SMSPartner implements SRFA_Gateway_Interface {
             return null;
         }
 
+        // SMS Partner capitalises delivery statuses ("Delivered", not "delivered").
+        // isset() is case-sensitive, so an exact-match lookup silently fell through
+        // to 'failed' for EVERY successfully delivered message. Combined with a
+        // dedup guard that treated 'failed' as "not yet sent", that produced 7-9
+        // duplicate reminders per customer. Always normalise before lookup.
         $status_map = [
             'delivered'     => 'delivered',
             'not delivered' => 'failed',
             'waiting'       => 'pending',
+            'sent'          => 'pending',
+            'buffered'      => 'pending',
             'ko'            => 'failed',
+            'expired'       => 'failed',
+            'rejected'      => 'failed',
         ];
-        $raw_status      = sanitize_text_field( $body['status'] );
-        $internal_status = isset( $status_map[ $raw_status ] ) ? $status_map[ $raw_status ] : 'failed';
+        $raw_status = sanitize_text_field( $body['status'] );
+        $lookup     = strtolower( trim( $raw_status ) );
+
+        if ( ! isset( $status_map[ $lookup ] ) ) {
+            // Unknown status: return null so the core leaves the row untouched.
+            // An unrecognised status must never be able to downgrade a successful
+            // send and make it eligible for a resend.
+            error_log( "[SMS Reminder] SMS Partner DLR: unknown status '{$raw_status}', row left untouched." );
+            return null;
+        }
+
+        $internal_status = $status_map[ $lookup ];
 
         return [
             'message_id' => sanitize_text_field( $body['msgId'] ),
