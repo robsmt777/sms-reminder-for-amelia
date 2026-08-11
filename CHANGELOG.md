@@ -5,6 +5,73 @@ Format : [version] — date · description
 
 ---
 
+## [1.4.0] — 2026-08-11
+
+Version corrective critique. **Mise à jour fortement recommandée pour toute
+installation utilisant SMS Partner.**
+
+### Le problème
+
+Sur une installation en production, chaque cliente a reçu **7 à 9 fois le même
+rappel** pendant 21 jours. Diagnostic complet, remonté depuis les logs :
+
+SMS Partner a commencé à renvoyer ses statuts d'accusé de réception
+**capitalisés** — `{"status":"Delivered"}` au lieu de `delivered` — aux alentours
+du 22 juillet 2026. Le code du plugin n'avait pas changé.
+
+`isset()` étant sensible à la casse, la correspondance de statut tombait dans le
+cas par défaut et enregistrait **chaque SMS correctement délivré en `failed`**.
+Le garde anti-doublon ne considérant comme « déjà envoyé » que les statuts
+`pending` et `delivered`, le rendez-vous redevenait éligible à chaque passage du
+cron — jusqu'à ce qu'il sorte de la fenêtre de rappel.
+
+Aucun échec d'API, aucune erreur réseau : le seul déclencheur était une
+majuscule dans la réponse d'un tiers.
+
+### Corrigé
+
+- **Correspondance de statut insensible à la casse** sur toutes les passerelles
+  (SMS Partner, Twilio), avec vocabulaire élargi (`sent`, `buffered`, `expired`,
+  `rejected`).
+- **Un statut non reconnu ne modifie plus rien.** `handle_dlr()` retourne `null`,
+  et le core laisse la ligne intacte. Auparavant, tout statut inconnu était
+  interprété comme un échec — le comportement exact qui a causé l'incident.
+  C'est la correction la plus importante : elle protège contre le *prochain*
+  changement de format d'une passerelle, pas seulement celui-ci.
+- **Garde anti-doublon fondé sur `sms_message_id`**, plus sur le statut. Un
+  identifiant de message renvoyé par la passerelle prouve que l'envoi a été
+  accepté ; le statut, lui, peut être dégradé après coup par un accusé de
+  réception. Les lignes `skipped` bloquent également le renvoi (un numéro
+  invalide ne se corrige pas tout seul).
+- **OVH** : un `bstatus` non numérique était converti en `0` par le cast `(int)`,
+  donc lu comme « délivré ». Une charge utile inexploitable laisse désormais la
+  ligne intacte.
+- **Webhook DLR** : une charge utile inexploitable renvoie `200 ok/ignored` au
+  lieu de `400`, sans toucher à la ligne. Les passerelles cessent de réessayer
+  indéfiniment sur une erreur qui ne se résoudra pas.
+
+### Ajouté — protection structurelle
+
+- **Contrainte `UNIQUE (appointment_id, appointment_datetime, reminder_slot)`.**
+  Même si toute la logique applicative échouait, la base refuserait la seconde
+  ligne. C'est la garantie de dernier recours.
+- **Migration de réparation**, automatique et idempotente :
+  - les lignes `failed` porteuses d'un `sms_message_id` sont remises en
+    `delivered` — elles n'étaient en échec qu'à cause de l'accusé mal interprété ;
+  - les doublons existants sont **archivés dans `{prefix}srfa_logs_dupes_backup`**
+    avant suppression, puis la contrainte UNIQUE est posée. Aucune donnée perdue.
+
+Vérifiée sur une base de production réelle : 896 lignes, 707 doublons archivés,
+0 doublon restant, contrainte posée sans erreur.
+
+### Leçon retenue
+
+Le format de réponse d'un tiers est une entrée non fiable. Deux règles
+appliquées partout dans cette version : normaliser avant toute comparaison, et
+ne jamais traiter « je ne comprends pas cette valeur » comme « c'est un échec ».
+
+---
+
 ## [1.3.0] — 2026-04-15
 
 ### Ajouté — Passerelles SMS multiples 🎉
